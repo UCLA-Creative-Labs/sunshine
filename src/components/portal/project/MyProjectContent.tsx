@@ -9,7 +9,7 @@ import {
     FaChevronRight,
 } from 'react-icons/fa6';
 import { SiFigma, SiNotion } from 'react-icons/si';
-import { getProjectById, updateProject } from '@/lib/supabase/projectService';
+import { getProjectById, updateProject, PROJECT_EDIT_DENIED_MESSAGE } from '@/lib/supabase/projectService';
 import {
     getProjectEvents,
     getProjectAnnouncements,
@@ -362,7 +362,8 @@ export default function MyProjectContent({
             }
         } catch (err) {
             console.error('Failed to save project:', err);
-            setError('Failed to save changes');
+            const denied = err instanceof Error && err.message === PROJECT_EDIT_DENIED_MESSAGE;
+            setError(denied ? PROJECT_EDIT_DENIED_MESSAGE : 'Failed to save changes');
         } finally {
             setIsSaving(false);
         }

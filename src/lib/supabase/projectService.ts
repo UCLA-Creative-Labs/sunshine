@@ -3,6 +3,7 @@ import { Project } from '@/types/project';
 import { parseGithubRepo } from '@/lib/github/parseRepo';
 
 export const INVALID_GITHUB_URL_MESSAGE = 'Enter a GitHub repository URL, e.g. https://github.com/org/repo';
+export const PROJECT_EDIT_DENIED_MESSAGE = "You don't have permission to edit this project.";
 
 export interface ProjectSettingsUpdate {
   projectName?: string;
@@ -13,10 +14,15 @@ export interface ProjectSettingsUpdate {
   logoUrl?: string | null;
 }
 
+// Columns the app reads from projects. Listed explicitly instead of select('*')
+// so queries keep working when column access is narrowed.
+const PROJECT_COLUMNS =
+  'id, created_at, year, quarter, projectName, projectDescription, projectLeads, projectManagers, projectMembers, logoUrl, demoDayUrl, instaPostUrl, prototypeUrl, githubUrl, figmaUrl, notionUrl, github_repo, slack_channel_id';
+
 export async function getProjectsByYear(year: string): Promise<Project[]> {
   const { data, error } = await supabase
     .from('projects')
-    .select('*')
+    .select(PROJECT_COLUMNS)
     .eq('year', year);
 
   if (error) {
@@ -30,7 +36,7 @@ export async function getProjectsByYear(year: string): Promise<Project[]> {
 export async function getAllProjects(): Promise<Project[]> {
   const { data, error } = await supabase
     .from('projects')
-    .select('*');
+    .select(PROJECT_COLUMNS);
 
   if (error) {
     console.error('Error fetching all projects:', error);
@@ -46,7 +52,7 @@ export async function getAllProjects(): Promise<Project[]> {
 export async function getProjectById(projectId: string): Promise<Project | null> {
   const { data, error } = await supabase
     .from('projects')
-    .select('*')
+    .select(PROJECT_COLUMNS)
     .eq('id', projectId)
     .single();
 
@@ -65,7 +71,7 @@ export async function createProject(project: Omit<Project, 'id'>): Promise<Proje
   const { data, error } = await supabase
     .from('projects')
     .insert(project)
-    .select()
+    .select(PROJECT_COLUMNS)
     .single();
 
   if (error) {
@@ -80,17 +86,19 @@ export async function createProject(project: Omit<Project, 'id'>): Promise<Proje
  * Updates an existing project in the database.
  */
 export async function updateProject(projectId: number, updates: Partial<Project>): Promise<Project | null> {
+  // An update blocked by RLS returns zero rows, not an error.
   const { data, error } = await supabase
     .from('projects')
     .update(updates)
     .eq('id', projectId)
-    .select()
-    .single();
+    .select(PROJECT_COLUMNS)
+    .maybeSingle();
 
   if (error) {
     console.error('Error updating project:', error);
     throw new Error(error.message);
   }
+  if (!data) throw new Error(PROJECT_EDIT_DENIED_MESSAGE);
 
   return data as Project;
 }
@@ -116,13 +124,15 @@ export async function updateProjectSettings(
     .from('projects')
     .update(finalUpdates)
     .eq('id', projectId)
-    .select('*')
-    .single();
+    .select(PROJECT_COLUMNS)
+    .maybeSingle();
 
-  if (error || !data) {
-    console.error('Error updating project settings:', error ? { ...error, message: error.message, stack: (error as Error).stack } : 'error object was null');
+  if (error) {
+    console.error('Error updating project settings:', { ...error, message: error.message, stack: (error as Error).stack });
     return null;
   }
+  // Same as updateProject: zero rows means RLS blocked the update.
+  if (!data) throw new Error(PROJECT_EDIT_DENIED_MESSAGE);
 
   return data as Project;
 }
