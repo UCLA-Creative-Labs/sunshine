@@ -2,8 +2,10 @@
 
 import { use, useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/lib/hooks/useAuth';
-import { getProjectById, updateProjectSettings, uploadProjectLogo } from '@/lib/supabase/projectService';
+import { getProjectById, updateProjectSettings, uploadProjectLogo, INVALID_GITHUB_URL_MESSAGE } from '@/lib/supabase/projectService';
+import { parseGithubRepo } from '@/lib/github/parseRepo';
 import { Project } from '@/types/project';
+import { ALLOWED_LOGO_TYPES } from '@/lib/supabase/projectService';
 
 interface SettingsField {
   key: keyof Pick<Project, 'githubUrl' | 'figmaUrl' | 'notionUrl'>;
@@ -34,6 +36,8 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
 
   const [saving, setSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [logoError, setLogoError] = useState<string | null>(null);
+  const [githubUrlError, setGithubUrlError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!projectId) return;
@@ -52,14 +56,42 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
     load();
   }, [projectId]);
 
+  useEffect(() => {
+    return () => {
+      if (logoPreview?.startsWith('blob:')) {
+        URL.revokeObjectURL(logoPreview);
+      }
+    }
+  }, [logoPreview]);
+
   const handleLogoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const maxLogoSize: number = 5 * 1024 * 1024;
+    if (file.size > maxLogoSize) {
+      e.target.value = '';
+      setLogoError("File must be under 5MB");
+      return;
+    }
+    if (!ALLOWED_LOGO_TYPES.includes(file.type)) {
+      e.target.value = '';
+      setLogoError("Please upload a PNG, JPG or SVG");
+      return;
+    }
+    setLogoError(null);
     setLogoFile(file);
     setLogoPreview(URL.createObjectURL(file));
   };
 
   const handleSave = async () => {
+    const trimmedGithubUrl = githubUrl.trim();
+    if (trimmedGithubUrl && !parseGithubRepo(trimmedGithubUrl)) {
+      setGithubUrlError(INVALID_GITHUB_URL_MESSAGE);
+      setSaveStatus('idle');
+      return;
+    }
+    setGithubUrlError(null);
+
     setSaving(true);
     setSaveStatus('idle');
 
@@ -68,10 +100,15 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
     if (logoFile) {
       const uploaded = await uploadProjectLogo(projectId, logoFile);
       if (uploaded) logoUrl = uploaded;
+      else {
+        setSaveStatus('error');
+        setSaving(false);
+        return;
+      }
     }
 
     const updated = await updateProjectSettings(projectId, {
-      githubUrl: githubUrl || null,
+      githubUrl: trimmedGithubUrl || null,
       figmaUrl: figmaUrl || null,
       notionUrl: notionUrl || null,
       logoUrl,
@@ -133,7 +170,10 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
               >
                 Upload image
               </button>
-              {logoPreview && logoPreview !== (project?.logoUrl ?? null) && (
+              {logoError && (
+                <p className="text-xs text-red-500">{logoError}</p>
+              )}
+              {logoPreview && !logoError && logoPreview !== (project?.logoUrl ?? null) && (
                 <p className="text-xs text-black/50">New logo selected — save to apply</p>
               )}
               <p className="text-xs text-black/40">PNG, JPG, SVG up to 5 MB</p>
@@ -164,6 +204,9 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
                   placeholder={placeholder}
                   className="w-full rounded-lg border border-[#D4D7E5] px-3 py-2 text-sm text-black placeholder:text-black/30 focus:outline-none focus:ring-2 focus:ring-[#3F86FF]/40"
                 />
+                {key === 'githubUrl' && githubUrlError && (
+                  <p className="text-sm text-red-500">{githubUrlError}</p>
+                )}
               </div>
             );
           })}

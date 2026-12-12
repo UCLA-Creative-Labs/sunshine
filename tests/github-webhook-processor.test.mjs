@@ -11,6 +11,11 @@ const issueEvent = (action) => ({
   deliveryId: 'delivery', eventType: 'issues',
   payload: { action, repository: { full_name: 'org/repo' }, issue },
 });
+const pushedIssueEvent = () => {
+  const event = issueEvent('opened');
+  event.payload.issue = { ...issue, body: 'Details\n\n<!-- sunshine-push task=42 at=2026-12-11T12:00:00.000Z -->' };
+  return event;
+};
 const prEvent = (action = 'opened') => ({
   deliveryId: 'delivery', eventType: 'pull_request',
   payload: { action, repository: { full_name: 'org/repo' }, pull_request: {
@@ -80,7 +85,9 @@ function database(steps, state = { processed: false, processed_at: null, error_m
 
 async function processor(options = {}) {
   const notifications = [];
+  const pushMarker = await loadTypeScript(new URL('../src/lib/github/pushMarker.ts', import.meta.url), {});
   const { processEvent } = await loadTypeScript(new URL('../src/lib/services/githubWebhookProcessor.ts', import.meta.url), {
+    '@/lib/github/pushMarker': pushMarker,
     './notificationService': {
       mapNotificationAction: (type, action) => ['assigned', 'unassigned'].includes(action) ? null : `${type}_${action}`,
       dispatchNotifications: async (...args) => {
@@ -102,19 +109,16 @@ const scenarios = [
   { name: 'assigned issue', event: issueEvent('assigned'), steps: [existingTask(), ...assignments()] },
   { name: 'new issue', event: issueEvent('opened'), steps: [
     step('tasks', 'select', null, 'task lookup'),
-    step('tasks', 'select', null, 'pending push lookup'),
     step('tasks', 'upsert', { id: 42 }, 'task upsert'),
     step('github_integrations', 'update', null, 'linking integration'),
     ...assignments(), step('activity_log', 'select', null, 'activity log lookup'),
     step('activity_log', 'insert', null, 'activity log insert'),
   ] },
-  { name: 'pending push bounce-back', event: issueEvent('opened'), steps: [
+  { name: 'pending push bounce-back', event: pushedIssueEvent(), steps: [
     step('tasks', 'select', null, 'task lookup'),
-    step('tasks', 'select', { id: 42 }, 'pending push lookup'),
+    { ...step('tasks', 'update', [{ id: 42 }], 'linking pushed task'), values: { github_issue_number: 10, github_push_pending_at: null } },
     step('tasks', 'update', null, 'updating task'),
-    step('tasks', 'update', null, 'linking pending task'),
     step('github_integrations', 'update', null, 'linking integration'),
-    ...assignments(),
   ] },
   { name: 'pull request', event: prEvent(), steps: [
     existingTask(), step('tasks', 'update', null, 'updating task'),
@@ -221,7 +225,7 @@ for (const [name, steps, pattern] of [
 }
 
 test('a task upsert with no returned row cannot mark the event processed', async () => {
-  const db = database([...initial(), ...scenarios[3].steps.slice(0, 2),
+  const db = database([...initial(), ...scenarios[3].steps.slice(0, 1),
     step('tasks', 'upsert'), recorded(),
   ]);
   const p = await processor();
@@ -257,7 +261,7 @@ const recoveredTaskSteps = () => [
   step('activity_log', 'select'), step('activity_log', 'insert'), completed(),
 ];
 
-for (const failAt of [3, 6, 7, 8]) {
+for (const failAt of [2, 5, 6, 7]) {
   test(`new-task recovery resumes unfinished writes after failure at step ${failAt}`, async () => {
     const p = await processor();
     const steps = scenarios.find(s => s.name === 'new issue').steps;
@@ -295,16 +299,16 @@ test('recovery after completion failure reuses an already written creation log',
 
 test('a pending task linked before a failure resumes the integration link without replacing portal assignments', async () => {
   const p = await processor();
-  const steps = scenarios.find(s => s.name === 'pending push bounce-back').steps;
-  const first = database([...initial(), ...steps.slice(0, 4),
-    { ...steps[4], error: 'integration link failed' }, recorded(),
+  const { steps, event } = scenarios.find(s => s.name === 'pending push bounce-back');
+  const first = database([...initial(), ...steps.slice(0, 3),
+    { ...steps[3], error: 'integration link failed' }, recorded(),
   ]);
-  await assert.rejects(p.processEvent(first.client, issueEvent('opened')), /integration link failed/);
+  await assert.rejects(p.processEvent(first.client, event), /integration link failed/);
   const retry = database([...initial(),
     step('tasks', 'select', { id: 42, synced_from_github: true, created_by: 'portal-user' }),
     step('tasks', 'update'), { ...step('github_integrations', 'update'), values: { task_id: 42 } }, completed(),
   ], first.state);
-  await p.processEvent(retry.client, { ...issueEvent('opened'), existingId: 7 });
+  await p.processEvent(retry.client, { ...event, existingId: 7 });
   assert.equal(retry.state.task_id, 42);
   assert.equal(retry.state.processed, true);
   assert.equal(retry.calls.some(q => q.table === 'task_assignments'), false);
