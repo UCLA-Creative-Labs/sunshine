@@ -36,6 +36,7 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
 
   const [saving, setSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [logoError, setLogoError] = useState<string | null>(null);
   const [githubUrlError, setGithubUrlError] = useState<string | null>(null);
 
@@ -94,6 +95,7 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
 
     setSaving(true);
     setSaveStatus('idle');
+    setSaveError(null);
 
     let logoUrl = project?.logoUrl ?? null;
 
@@ -107,12 +109,18 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
       }
     }
 
-    const updated = await updateProjectSettings(projectId, {
-      githubUrl: trimmedGithubUrl || null,
-      figmaUrl: figmaUrl || null,
-      notionUrl: notionUrl || null,
-      logoUrl,
-    });
+    let updated: Project | null = null;
+    try {
+      updated = await updateProjectSettings(projectId, {
+        githubUrl: trimmedGithubUrl || null,
+        figmaUrl: figmaUrl || null,
+        notionUrl: notionUrl || null,
+        logoUrl,
+      });
+    } catch (err) {
+      // updateProjectSettings only throws messages written for the user.
+      if (err instanceof Error) setSaveError(err.message);
+    }
 
     setSaving(false);
     setSaveStatus(updated ? 'success' : 'error');
@@ -226,7 +234,7 @@ export default function SettingsPage({ params }: { params: Promise<{ projectId: 
             <p className="text-sm text-green-600">Changes saved!</p>
           )}
           {saveStatus === 'error' && (
-            <p className="text-sm text-red-500">Failed to save. Please try again.</p>
+            <p className="text-sm text-red-500">{saveError ?? 'Failed to save. Please try again.'}</p>
           )}
         </div>
       </div>

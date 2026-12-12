@@ -3,6 +3,7 @@ import { Project } from '@/types/project';
 import { parseGithubRepo } from '@/lib/github/parseRepo';
 
 export const INVALID_GITHUB_URL_MESSAGE = 'Enter a GitHub repository URL, e.g. https://github.com/org/repo';
+export const PROJECT_EDIT_DENIED_MESSAGE = "You don't have permission to edit this project.";
 
 export interface ProjectSettingsUpdate {
   projectName?: string;
@@ -85,17 +86,19 @@ export async function createProject(project: Omit<Project, 'id'>): Promise<Proje
  * Updates an existing project in the database.
  */
 export async function updateProject(projectId: number, updates: Partial<Project>): Promise<Project | null> {
+  // An update blocked by RLS returns zero rows, not an error.
   const { data, error } = await supabase
     .from('projects')
     .update(updates)
     .eq('id', projectId)
     .select(PROJECT_COLUMNS)
-    .single();
+    .maybeSingle();
 
   if (error) {
     console.error('Error updating project:', error);
     throw new Error(error.message);
   }
+  if (!data) throw new Error(PROJECT_EDIT_DENIED_MESSAGE);
 
   return data as Project;
 }
@@ -122,12 +125,14 @@ export async function updateProjectSettings(
     .update(finalUpdates)
     .eq('id', projectId)
     .select(PROJECT_COLUMNS)
-    .single();
+    .maybeSingle();
 
-  if (error || !data) {
-    console.error('Error updating project settings:', error ? { ...error, message: error.message, stack: (error as Error).stack } : 'error object was null');
+  if (error) {
+    console.error('Error updating project settings:', { ...error, message: error.message, stack: (error as Error).stack });
     return null;
   }
+  // Same as updateProject: zero rows means RLS blocked the update.
+  if (!data) throw new Error(PROJECT_EDIT_DENIED_MESSAGE);
 
   return data as Project;
 }
