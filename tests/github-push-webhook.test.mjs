@@ -36,6 +36,11 @@ function memoryDb(seed) {
         q.preds.push((r) => any.some((p) => p(r)));
         return b;
       },
+      contains(column, value) {
+        q.preds.push((r) => Object.entries(value).every(([key, expected]) => r[column]?.[key] === expected));
+        return b;
+      },
+      limit() { return b; },
       single() { q.single = true; return b; },
       maybeSingle() { q.single = true; return b; },
       then(resolve, reject) { return Promise.resolve().then(() => run(q)).then(resolve, reject); },
