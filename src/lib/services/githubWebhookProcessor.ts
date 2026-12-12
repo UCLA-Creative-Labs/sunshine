@@ -1,11 +1,10 @@
-import { SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { parsePushMarker, stripPushMarker, type PushMarker } from '@/lib/github/pushMarker';
 import {
   dispatchNotifications,
   mapNotificationAction,
-  NotificationEvent,
+  type NotificationEvent,
 } from './notificationService';
-
-const PENDING_PUSH_WINDOW_MS = 30_000;
 
 export interface WebhookEvent {
   deliveryId: string;
@@ -132,7 +131,7 @@ export async function processEvent(
           repoFullName: repoObj?.full_name,
           repoUrl: repoObj?.html_url,
           issueUrl: item.html_url,
-          description: issue?.body ?? pr?.body ?? null,
+          description: issue ? stripPushMarker(issue.body) : pr?.body ?? null,
           labels: issue?.labels?.map((l) => l.name).filter(Boolean),
           assignees: issue?.assignees?.map((a) => a.login).filter(Boolean),
           actor: senderObj?.login,
@@ -194,10 +193,9 @@ async function processIssueEvent(
         return;
       }
 
-      // bounce-back from "push to github" — link to the pending task instead of creating a duplicate
-      const pendingTaskId = await findPendingPushTask(supabase, projectId);
-      if (pendingTaskId) {
-        await linkPendingTaskToIssue(supabase, pendingTaskId, issue, integrationId);
+      // bounce-back from "push to github" — link the task that pushed this issue instead of creating a duplicate
+      const marker = parsePushMarker(issue.body);
+      if (marker && (await linkPushedTask(supabase, projectId, marker, issue, integrationId))) {
         return;
       }
 
@@ -236,35 +234,16 @@ async function processIssueEvent(
   }
 }
 
-async function findPendingPushTask(
+// Links only while the push named by the marker still holds its lock, so a
+// copied, stale, or forged marker cannot claim a task; that issue is imported.
+async function linkPushedTask(
   supabase: SupabaseClient,
   projectId: string,
-): Promise<number | null> {
-  const cutoff = new Date(Date.now() - PENDING_PUSH_WINDOW_MS).toISOString();
-  const { data } = await supabase
-    .from('tasks')
-    .select('id')
-    .eq('project_id', projectId)
-    .eq('synced_from_github', false)
-    .is('github_issue_number', null)
-    .not('github_push_pending_at', 'is', null)
-    .gte('github_push_pending_at', cutoff)
-    .order('github_push_pending_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  return (data as { id: number } | null)?.id ?? null;
-}
-
-async function linkPendingTaskToIssue(
-  supabase: SupabaseClient,
-  taskId: number,
+  marker: PushMarker,
   issue: GithubIssue,
   integrationId: number,
-): Promise<void> {
-  await updateTaskFromIssue(supabase, taskId, issue);
-
-  await supabase
+): Promise<boolean> {
+  const { data: linked, error } = await supabase
     .from('tasks')
     .update({
       github_issue_number: issue.number,
@@ -273,16 +252,27 @@ async function linkPendingTaskToIssue(
       synced_from_github: true,
       last_github_sync_at: new Date().toISOString(),
     })
-    .eq('id', taskId);
+    .eq('id', marker.taskId)
+    .eq('project_id', projectId)
+    .eq('github_push_pending_at', marker.pendingAt)
+    .is('github_issue_number', null)
+    .select('id');
+
+  if (error) {
+    throw new Error(`linking pushed task ${marker.taskId} to issue #${issue.number} failed: ${error.message}`);
+  }
+  if (!linked?.length) return false;
+
+  await updateTaskFromIssue(supabase, marker.taskId, issue);
 
   await supabase
     .from('github_integrations')
-    .update({ task_id: taskId })
+    .update({ task_id: marker.taskId })
     .eq('id', integrationId);
 
-  if (issue.assignees?.length) {
-    await syncAssignments(supabase, taskId, issue.assignees);
-  }
+  // No assignment sync: the push sent the portal's assignees to GitHub, so
+  // syncing back could only drop portal members without a GitHub username.
+  return true;
 }
 
 async function createTaskFromIssue(
@@ -299,7 +289,7 @@ async function createTaskFromIssue(
       {
         project_id: projectId,
         name: issue.title,
-        description: issue.body,
+        description: stripPushMarker(issue.body),
         status: issue.state === 'open' ? 'todo' : 'done',
         priority: extractPriority(issue.labels),
         label: labelInfo.name,
@@ -347,7 +337,7 @@ async function updateTaskFromIssue(
     .from('tasks')
     .update({
       name: issue.title,
-      description: issue.body,
+      description: stripPushMarker(issue.body),
       status: issue.state === 'open' ? 'todo' : 'done',
       priority: extractPriority(issue.labels),
       last_github_sync_at: new Date().toISOString(),

@@ -73,6 +73,7 @@ async function setup(options = {}) {
       },
     },
     '@/lib/permissions/githubAccess': { userCanActOnTaskIssue: async () => ({ allowed: !options.denied, reason: 'Access denied' }) },
+    '@/lib/github/pushMarker': await loadTypeScript(new URL('../src/lib/github/pushMarker.ts', import.meta.url), {}),
   });
   return {
     task, calls, get issueCalls() { return issueCalls; },
@@ -152,16 +153,15 @@ test('a lock database failure returns 500 without creating an issue', async () =
   assert.equal(s.calls.some((q) => q.kind === 'clear'), false);
 });
 
-test('a failed task link releases the owned lock after GitHub creates the issue', async () => {
+test('a failed task link keeps the lock so the opened webhook can still link the issue', async () => {
   const s = await setup({ fail: 'link' });
   const response = await s.post();
   assert.equal(response.status, 500);
   assert.match((await response.json()).error, /Issue created on GitHub, but failed to link/);
   assert.equal(s.issueCalls, 1);
-  assert.equal(s.task.github_push_pending_at, null);
   const claim = s.calls.find((q) => q.kind === 'claim');
-  const clear = s.calls.find((q) => q.kind === 'clear');
-  assert.ok(clear.filters.some(([key, value]) => key === 'github_push_pending_at' && value === claim.values.github_push_pending_at));
+  assert.equal(s.task.github_push_pending_at, claim.values.github_push_pending_at);
+  assert.equal(s.calls.some((q) => q.kind === 'clear'), false);
 });
 
 for (const [name, options] of [

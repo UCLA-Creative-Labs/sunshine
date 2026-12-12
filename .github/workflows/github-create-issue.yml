@@ -4,7 +4,11 @@ on:
   pull_request:
     paths:
       - 'src/app/api/github/create-issue/**'
+      - 'src/lib/github/pushMarker.ts'
+      - 'src/lib/services/githubWebhookProcessor.ts'
       - 'tests/github-create-issue.test.mjs'
+      - 'tests/github-push-webhook.test.mjs'
+      - 'tests/github-push-marker.test.mjs'
       - 'tests/helpers/load-typescript.mjs'
       - '.github/workflows/github-create-issue.yml'
   workflow_dispatch:
@@ -22,4 +26,4 @@ jobs:
         with:
           node-version: '22.22.3'
       - name: Run isolated route regression tests
-        run: node --experimental-vm-modules --test tests/github-create-issue.test.mjs
+        run: node --experimental-vm-modules --test tests/github-create-issue.test.mjs tests/github-push-webhook.test.mjs tests/github-push-marker.test.mjs

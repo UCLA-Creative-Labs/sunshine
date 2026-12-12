@@ -4,6 +4,7 @@ import { createClient } from '@/lib/supabase/server';
 import { getInstallationClient } from '@/lib/github/githubApp';
 import { getUserOctokit } from '@/lib/github/userOctokit';
 import { userCanActOnTaskIssue } from '@/lib/permissions/githubAccess';
+import { appendPushMarker } from '@/lib/github/pushMarker';
 
 export const runtime = 'nodejs';
 
@@ -177,7 +178,8 @@ export async function POST(request: NextRequest) {
                 owner,
                 repo,
                 title: task.name,
-                body: task.description || 'No description provided.',
+                // The marker lets the `opened` webhook link this exact push.
+                body: appendPushMarker(task.description || 'No description provided.', taskId, lock.pendingAt),
                 assignees,
             });
             issueData = response.data;
@@ -213,7 +215,8 @@ export async function POST(request: NextRequest) {
 
         if (updateError) {
             console.error('Failed to update task with GitHub issue info:', updateError);
-            await clearLock(supabase, lock);
+            // Keep the lock: the issue exists, and the `opened` webhook links it
+            // only while this push still holds the lock. It expires on its own.
             lock = null;
             return NextResponse.json(
                 {
