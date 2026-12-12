@@ -1,11 +1,10 @@
-import { SupabaseClient } from '@supabase/supabase-js';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { parsePushMarker, stripPushMarker, type PushMarker } from '@/lib/github/pushMarker';
 import {
   dispatchNotifications,
   mapNotificationAction,
-  NotificationEvent,
+  type NotificationEvent,
 } from './notificationService';
-
-const PENDING_PUSH_WINDOW_MS = 30_000;
 
 export interface WebhookEvent {
   deliveryId: string;
@@ -104,10 +103,13 @@ export async function processEvent(
       await processPREvent(supabase, projectId, action, pr);
     }
 
-    await supabase
+    const { error: processedError } = await supabase
       .from('github_integrations')
       .update({ processed: true, processed_at: new Date().toISOString() })
       .eq('id', integrationId);
+    if (processedError) {
+      throw new Error(`marking delivery ${deliveryId} processed failed: ${processedError.message}`);
+    }
 
     // best-effort chat notification — never let failure here surface to github
     const notificationAction = mapNotificationAction(eventType, action);
@@ -132,7 +134,7 @@ export async function processEvent(
           repoFullName: repoObj?.full_name,
           repoUrl: repoObj?.html_url,
           issueUrl: item.html_url,
-          description: issue?.body ?? pr?.body ?? null,
+          description: issue ? stripPushMarker(issue.body) : pr?.body ?? null,
           labels: issue?.labels?.map((l) => l.name).filter(Boolean),
           assignees: issue?.assignees?.map((a) => a.login).filter(Boolean),
           actor: senderObj?.login,
@@ -149,10 +151,15 @@ export async function processEvent(
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await supabase
+    const { error: recordError } = await supabase
       .from('github_integrations')
-      .update({ error_message: message })
+      .update({ processed: false, processed_at: null, error_message: message })
       .eq('id', integrationId);
+    if (recordError) {
+      throw new Error(
+        `recording failure for delivery ${deliveryId} failed: ${recordError.message}; original error: ${message}`,
+      );
+    }
     throw err;
   }
 }
@@ -162,11 +169,14 @@ async function resolveProjectId(
   repoFullName: string | undefined,
 ): Promise<string | null> {
   if (!repoFullName) return null;
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('projects')
     .select('id')
     .eq('github_repo', repoFullName.toLowerCase())
     .maybeSingle();
+  if (error) {
+    throw new Error(`project lookup failed for repository ${repoFullName}: ${error.message}`);
+  }
   return (data as { id: string } | null)?.id ?? null;
 }
 
@@ -177,27 +187,41 @@ async function processIssueEvent(
   issue: GithubIssue,
   integrationId: number,
 ): Promise<void> {
-  const { data: existing } = await supabase
+  const { data: existing, error: existingError } = await supabase
     .from('tasks')
-    .select('id')
+    .select('id, synced_from_github, created_by')
     .eq('project_id', projectId)
     .eq('github_issue_number', issue.number)
     .maybeSingle();
+  if (existingError) {
+    throw new Error(`task lookup failed for issue #${issue.number}: ${existingError.message}`);
+  }
 
-  const existingTaskId = (existing as { id: number } | null)?.id ?? null;
+  const existingTask = existing as { id: number; synced_from_github: boolean; created_by: string | null } | null;
+  const existingTaskId = existingTask?.id ?? null;
 
   switch (action) {
     case 'opened':
     case 'reopened': {
       if (existingTaskId) {
         await updateTaskFromIssue(supabase, existingTaskId, issue);
+        await linkIntegrationToTask(supabase, integrationId, existingTaskId);
+        // An `opened` event for a task this webhook imported is a replay of a
+        // failed import: resume its remaining writes. Never touch assignments
+        // on portal tasks (pushed or reopened); portal members without a
+        // GitHub username would be removed. assigned/unassigned handle changes.
+        if (action === 'opened' && existingTask?.synced_from_github && existingTask.created_by === null) {
+          if (issue.assignees?.length) {
+            await syncAssignments(supabase, existingTaskId, issue.assignees);
+          }
+          await ensureTaskCreationActivity(supabase, projectId, existingTaskId, issue);
+        }
         return;
       }
 
-      // bounce-back from "push to github" — link to the pending task instead of creating a duplicate
-      const pendingTaskId = await findPendingPushTask(supabase, projectId);
-      if (pendingTaskId) {
-        await linkPendingTaskToIssue(supabase, pendingTaskId, issue, integrationId);
+      // bounce-back from "push to github" — link the task that pushed this issue instead of creating a duplicate
+      const marker = parsePushMarker(issue.body);
+      if (marker && (await linkPushedTask(supabase, projectId, marker, issue, integrationId))) {
         return;
       }
 
@@ -214,7 +238,7 @@ async function processIssueEvent(
 
     case 'closed': {
       if (existingTaskId) {
-        await supabase
+        const { error } = await supabase
           .from('tasks')
           .update({
             status: 'done',
@@ -222,6 +246,9 @@ async function processIssueEvent(
             last_github_sync_at: new Date().toISOString(),
           })
           .eq('id', existingTaskId);
+        if (error) {
+          throw new Error(`closing task ${existingTaskId} for issue #${issue.number} failed: ${error.message}`);
+        }
       }
       return;
     }
@@ -236,35 +263,16 @@ async function processIssueEvent(
   }
 }
 
-async function findPendingPushTask(
+// Links only while the push named by the marker still holds its lock, so a
+// copied, stale, or forged marker cannot claim a task; that issue is imported.
+async function linkPushedTask(
   supabase: SupabaseClient,
   projectId: string,
-): Promise<number | null> {
-  const cutoff = new Date(Date.now() - PENDING_PUSH_WINDOW_MS).toISOString();
-  const { data } = await supabase
-    .from('tasks')
-    .select('id')
-    .eq('project_id', projectId)
-    .eq('synced_from_github', false)
-    .is('github_issue_number', null)
-    .not('github_push_pending_at', 'is', null)
-    .gte('github_push_pending_at', cutoff)
-    .order('github_push_pending_at', { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  return (data as { id: number } | null)?.id ?? null;
-}
-
-async function linkPendingTaskToIssue(
-  supabase: SupabaseClient,
-  taskId: number,
+  marker: PushMarker,
   issue: GithubIssue,
   integrationId: number,
-): Promise<void> {
-  await updateTaskFromIssue(supabase, taskId, issue);
-
-  await supabase
+): Promise<boolean> {
+  const { data: linked, error } = await supabase
     .from('tasks')
     .update({
       github_issue_number: issue.number,
@@ -273,16 +281,23 @@ async function linkPendingTaskToIssue(
       synced_from_github: true,
       last_github_sync_at: new Date().toISOString(),
     })
-    .eq('id', taskId);
+    .eq('id', marker.taskId)
+    .eq('project_id', projectId)
+    .eq('github_push_pending_at', marker.pendingAt)
+    .is('github_issue_number', null)
+    .select('id');
 
-  await supabase
-    .from('github_integrations')
-    .update({ task_id: taskId })
-    .eq('id', integrationId);
-
-  if (issue.assignees?.length) {
-    await syncAssignments(supabase, taskId, issue.assignees);
+  if (error) {
+    throw new Error(`linking pushed task ${marker.taskId} to issue #${issue.number} failed: ${error.message}`);
   }
+  if (!linked?.length) return false;
+
+  await updateTaskFromIssue(supabase, marker.taskId, issue);
+  await linkIntegrationToTask(supabase, integrationId, marker.taskId);
+
+  // No assignment sync: the push sent the portal's assignees to GitHub, so
+  // syncing back could only drop portal members without a GitHub username.
+  return true;
 }
 
 async function createTaskFromIssue(
@@ -299,7 +314,7 @@ async function createTaskFromIssue(
       {
         project_id: projectId,
         name: issue.title,
-        description: issue.body,
+        description: stripPushMarker(issue.body),
         status: issue.state === 'open' ? 'todo' : 'done',
         priority: extractPriority(issue.labels),
         label: labelInfo.name,
@@ -314,28 +329,66 @@ async function createTaskFromIssue(
     .select('id')
     .single();
 
-  if (upsertErr) {
-    throw new Error(`task upsert failed for issue #${issue.number}: ${upsertErr.message}`);
+  if (upsertErr || !task) {
+    throw new Error(`task upsert failed for issue #${issue.number}: ${upsertErr?.message ?? 'no row returned'}`);
   }
-  if (!task) return;
 
   const taskId = (task as { id: number }).id;
 
-  await supabase
-    .from('github_integrations')
-    .update({ task_id: taskId })
-    .eq('id', integrationId);
+  await linkIntegrationToTask(supabase, integrationId, taskId);
 
   if (issue.assignees?.length) {
     await syncAssignments(supabase, taskId, issue.assignees);
   }
 
-  await supabase.from('activity_log').insert({
+  await ensureTaskCreationActivity(supabase, projectId, taskId, issue);
+}
+
+async function linkIntegrationToTask(
+  supabase: SupabaseClient,
+  integrationId: number,
+  taskId: number,
+): Promise<void> {
+  const { error: integrationError } = await supabase
+    .from('github_integrations')
+    .update({ task_id: taskId })
+    .eq('id', integrationId);
+  if (integrationError) {
+    throw new Error(`linking integration ${integrationId} to task ${taskId} failed: ${integrationError.message}`);
+  }
+}
+
+async function ensureTaskCreationActivity(
+  supabase: SupabaseClient,
+  projectId: string,
+  taskId: number,
+  issue: GithubIssue,
+): Promise<void> {
+  // Completion can fail after the log insert succeeded. Replays should reuse
+  // that entry rather than inserting another creation message for the same task.
+  const { data: activity, error: lookupError } = await supabase
+    .from('activity_log')
+    .select('id')
+    .eq('project_id', projectId)
+    .eq('task_id', taskId)
+    .eq('action', 'created_task_from_github')
+    .contains('metadata', { github_issue_number: issue.number })
+    .limit(1)
+    .maybeSingle();
+  if (lookupError) {
+    throw new Error(`activity log lookup failed for task ${taskId}: ${lookupError.message}`);
+  }
+  if (activity) return;
+
+  const { error: activityError } = await supabase.from('activity_log').insert({
     action: 'created_task_from_github',
     project_id: projectId,
     task_id: taskId,
     metadata: { github_issue_number: issue.number },
   });
+  if (activityError) {
+    throw new Error(`activity log insert failed for task ${taskId}: ${activityError.message}`);
+  }
 }
 
 async function updateTaskFromIssue(
@@ -343,16 +396,19 @@ async function updateTaskFromIssue(
   taskId: number,
   issue: GithubIssue,
 ): Promise<void> {
-  await supabase
+  const { error } = await supabase
     .from('tasks')
     .update({
       name: issue.title,
-      description: issue.body,
+      description: stripPushMarker(issue.body),
       status: issue.state === 'open' ? 'todo' : 'done',
       priority: extractPriority(issue.labels),
       last_github_sync_at: new Date().toISOString(),
     })
     .eq('id', taskId);
+  if (error) {
+    throw new Error(`updating task ${taskId} from issue #${issue.number} failed: ${error.message}`);
+  }
 }
 
 async function syncAssignments(
@@ -361,22 +417,31 @@ async function syncAssignments(
   assignees: GithubAssignee[],
 ): Promise<void> {
   // delete then insert — brief gap is fine since the UI uses refetch, not realtime
-  await supabase.from('task_assignments').delete().eq('task_id', taskId);
+  const { error: deleteError } = await supabase.from('task_assignments').delete().eq('task_id', taskId);
+  if (deleteError) {
+    throw new Error(`clearing assignments for task ${taskId} failed: ${deleteError.message}`);
+  }
 
   const usernames = assignees.map((a) => a.login.toLowerCase()).filter(Boolean);
   if (!usernames.length) return;
 
-  const { data: profiles } = await supabase
+  const { data: profiles, error: profilesError } = await supabase
     .from('profiles')
     .select('id')
     .in('github_username', usernames);
+  if (profilesError) {
+    throw new Error(`assignee profile lookup failed for task ${taskId}: ${profilesError.message}`);
+  }
 
   const matched = (profiles as { id: string }[] | null) ?? [];
   if (!matched.length) return;
 
-  await supabase
+  const { error: insertError } = await supabase
     .from('task_assignments')
     .insert(matched.map((p) => ({ task_id: taskId, user_id: p.id, assigned_by: null })));
+  if (insertError) {
+    throw new Error(`saving assignments for task ${taskId} failed: ${insertError.message}`);
+  }
 }
 
 async function processPREvent(
@@ -391,12 +456,15 @@ async function processPREvent(
 
   const issueNumber = Number.parseInt(ref[1], 10);
 
-  const { data: task } = await supabase
+  const { data: task, error: taskError } = await supabase
     .from('tasks')
     .select('id')
     .eq('project_id', projectId)
     .eq('github_issue_number', issueNumber)
     .maybeSingle();
+  if (taskError) {
+    throw new Error(`task lookup failed for pull request #${pr.number}: ${taskError.message}`);
+  }
 
   if (!task) return;
 
@@ -414,7 +482,10 @@ async function processPREvent(
     updates.completed_at = new Date().toISOString();
   }
 
-  await supabase.from('tasks').update(updates).eq('id', taskId);
+  const { error: updateError } = await supabase.from('tasks').update(updates).eq('id', taskId);
+  if (updateError) {
+    throw new Error(`updating task ${taskId} from pull request #${pr.number} failed: ${updateError.message}`);
+  }
 }
 
 function extractPriority(labels: GithubLabel[] | undefined): string {
