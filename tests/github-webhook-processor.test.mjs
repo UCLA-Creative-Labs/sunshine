@@ -293,33 +293,60 @@ test('recovery after completion failure reuses an already written creation log',
   retry.assertComplete();
 });
 
-test('a pending task linked before a failure resumes integration and assignment writes', async () => {
+test('a pending task linked before a failure resumes the integration link without replacing portal assignments', async () => {
   const p = await processor();
   const steps = scenarios.find(s => s.name === 'pending push bounce-back').steps;
   const first = database([...initial(), ...steps.slice(0, 4),
     { ...steps[4], error: 'integration link failed' }, recorded(),
   ]);
   await assert.rejects(p.processEvent(first.client, issueEvent('opened')), /integration link failed/);
-  const retrySteps = recoveredTaskSteps();
-  retrySteps[0].data.created_by = 'portal-user';
-  retrySteps.splice(-3, 2); // pushed portal tasks do not get an imported-task creation log
-  const retry = database([...initial(), ...retrySteps], first.state);
+  const retry = database([...initial(),
+    step('tasks', 'select', { id: 42, synced_from_github: true, created_by: 'portal-user' }),
+    step('tasks', 'update'), { ...step('github_integrations', 'update'), values: { task_id: 42 } }, completed(),
+  ], first.state);
   await p.processEvent(retry.client, { ...issueEvent('opened'), existingId: 7 });
   assert.equal(retry.state.task_id, 42);
   assert.equal(retry.state.processed, true);
-  assert.ok(retry.calls.some(q => q.table === 'task_assignments' && q.operation === 'insert'));
+  assert.equal(retry.calls.some(q => q.table === 'task_assignments'), false);
   first.assertComplete();
   retry.assertComplete();
 });
 
-test('reopening an existing portal task syncs assignments without a false creation log', async () => {
-  const db = database([...initial(), step('tasks', 'select', { id: 42, synced_from_github: true, created_by: 'portal-user' }), step('tasks', 'update'),
-    step('github_integrations', 'update'), ...assignments(), completed(),
+// Review blocker on #380: opened/reopened on an existing task must not wipe
+// portal assignments (most profiles have no github_username).
+for (const [name, action, task, assignees] of [
+  ['a pushed portal task opened with GitHub assignees', 'opened', { synced_from_github: true, created_by: 'portal-user' }, [{ login: 'Developer' }]],
+  ['a pushed portal task opened with no GitHub assignees', 'opened', { synced_from_github: true, created_by: 'portal-user' }, []],
+  ['a portal task reopened with no GitHub assignees', 'reopened', { synced_from_github: false, created_by: 'portal-user' }, []],
+  ['an imported task reopened with GitHub assignees', 'reopened', { synced_from_github: true, created_by: null }, [{ login: 'Developer' }]],
+  ['an imported task reopened with no GitHub assignees', 'reopened', { synced_from_github: true, created_by: null }, []],
+]) {
+  test(`${name} keeps its portal assignments and gets no creation log`, async () => {
+    const db = database([...initial(), step('tasks', 'select', { id: 42, ...task }), step('tasks', 'update'),
+      step('github_integrations', 'update'), completed(),
+    ]);
+    const p = await processor();
+    const event = issueEvent(action);
+    event.payload.issue = { ...issue, assignees };
+    await p.processEvent(db.client, event);
+    assert.equal(db.state.processed, true);
+    assert.equal(db.calls.some(q => q.table === 'task_assignments' || q.table === 'profiles'), false);
+    assert.equal(db.calls.some(q => q.table === 'activity_log'), false);
+    db.assertComplete();
+  });
+}
+
+test('replaying the opened event of an imported issue with no assignees does not clear assignments', async () => {
+  const db = database([...initial(), step('tasks', 'select', { id: 42, synced_from_github: true, created_by: null }),
+    step('tasks', 'update'), step('github_integrations', 'update'),
+    step('activity_log', 'select', { id: 900 }), completed(),
   ]);
   const p = await processor();
-  await p.processEvent(db.client, issueEvent('reopened'));
+  const event = issueEvent('opened');
+  event.payload.issue = { ...issue, assignees: [] };
+  await p.processEvent(db.client, { ...event, existingId: 7 });
   assert.equal(db.state.processed, true);
-  assert.equal(db.calls.some(q => q.table === 'activity_log'), false);
+  assert.equal(db.calls.some(q => q.table === 'task_assignments'), false);
   db.assertComplete();
 });
 

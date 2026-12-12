@@ -206,13 +206,15 @@ async function processIssueEvent(
     case 'reopened': {
       if (existingTaskId) {
         await updateTaskFromIssue(supabase, existingTaskId, issue);
-        // A previous attempt may have created/linked the task before a later
-        // write failed. Resume those writes instead of treating existence as done.
         await linkIntegrationToTask(supabase, integrationId, existingTaskId);
-        await syncAssignments(supabase, existingTaskId, issue.assignees ?? []);
-        // Portal-created tasks can also be synced from GitHub after a push.
-        // Their original creation belongs to the portal user, not this webhook.
-        if (existingTask?.synced_from_github && existingTask.created_by === null) {
+        // An `opened` event for a task this webhook imported is a replay of a
+        // failed import: resume its remaining writes. Never touch assignments
+        // on portal tasks (pushed or reopened); portal members without a
+        // GitHub username would be removed. assigned/unassigned handle changes.
+        if (action === 'opened' && existingTask?.synced_from_github && existingTask.created_by === null) {
+          if (issue.assignees?.length) {
+            await syncAssignments(supabase, existingTaskId, issue.assignees);
+          }
           await ensureTaskCreationActivity(supabase, projectId, existingTaskId, issue);
         }
         return;
