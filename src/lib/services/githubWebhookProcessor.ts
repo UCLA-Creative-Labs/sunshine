@@ -38,6 +38,7 @@ interface GithubPullRequest {
   id: number;
   node_id: string;
   number: number;
+  title: string;
   body: string | null;
   html_url: string;
   merged: boolean;
@@ -123,7 +124,7 @@ export async function processEvent(
         const repoObj = payload.repository as
           | { full_name?: string; html_url?: string }
           | undefined;
-        const taskName = (issue?.title ?? `Pull request #${pr?.number ?? ''}`).trim();
+        const taskName = (issue?.title ?? pr?.title ?? `Pull request #${pr?.number ?? ''}`).trim();
 
         const event: NotificationEvent = {
           action: notificationAction,
