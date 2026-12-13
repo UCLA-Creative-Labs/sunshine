@@ -1,4 +1,5 @@
 import { SupabaseClient } from '@supabase/supabase-js';
+import { escapeSlack, githubMarkdownToSlack } from '@/lib/slack/mrkdwn';
 
 const NOTIFICATION_TIMEOUT_MS = 2500;
 const BODY_EXCERPT_MAX = 500;
@@ -115,7 +116,7 @@ function buildSlackMessage(event: NotificationEvent) {
       type: 'section',
       text: {
         type: 'mrkdwn',
-        text: truncate(event.description.trim(), BODY_EXCERPT_MAX),
+        text: githubMarkdownToSlack(event.description, BODY_EXCERPT_MAX),
       },
     });
   }
@@ -157,11 +158,6 @@ function buildSlackMessage(event: NotificationEvent) {
     text: topText,
     attachments: [{ color, blocks }],
   };
-}
-
-// minimal escape — slack mrkdwn treats <, >, & specially inside link text
-function escapeSlack(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 interface DiscordField {

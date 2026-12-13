@@ -19,7 +19,7 @@ const pushedIssueEvent = () => {
 const prEvent = (action = 'opened') => ({
   deliveryId: 'delivery', eventType: 'pull_request',
   payload: { action, repository: { full_name: 'org/repo' }, pull_request: {
-    id: 456, node_id: 'pr-node', number: 20, body: 'Closes #10',
+    id: 456, node_id: 'pr-node', number: 20, title: 'PR title', body: 'Closes #10',
     html_url: 'https://github.com/org/repo/pull/20', merged: true,
   } },
 });
@@ -407,3 +407,19 @@ test('a PR without a matching task is processed without inventing a task', async
   assert.equal(db.state.processed, true);
   db.assertComplete();
 });
+
+for (const [name, title, expected] of [
+  ['uses the PR title', 'PR title', 'PR title'],
+  ['falls back to the PR number when the title is missing', undefined, 'Pull request #20'],
+]) {
+  test(`a PR notification ${name}`, async () => {
+    const db = database([...initial(), step('tasks', 'select'), completed()]);
+    const p = await processor();
+    const event = prEvent();
+    event.payload.pull_request.title = title;
+    await p.processEvent(db.client, event);
+    const [, , notification] = p.notifications[0];
+    assert.equal(notification.taskName, expected);
+    db.assertComplete();
+  });
+}
